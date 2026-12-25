@@ -108,7 +108,7 @@ jobs:
       - name: Build (Release, Universal, ad-hoc signed)
         working-directory: upstream
         run: |
-          set -o pipefail
+          set +e
           xcodebuild \
             -workspace SmartTube.xcworkspace \
             -scheme SmartTube \
@@ -117,14 +117,15 @@ jobs:
             -derivedDataPath "$GITHUB_WORKSPACE/DerivedData" \
             ARCHS="arm64 x86_64" \
             ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="-" \
-            DEVELOPMENT_TEAM="" \
-            CODE_SIGNING_REQUIRED=YES \
-            CODE_SIGNING_ALLOWED=YES \
-            CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
-            ENABLE_HARDENED_RUNTIME=NO \
+            CODE_SIGNING_ALLOWED=NO \
             build 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | grep -E "error:|BUILD (SUCCEEDED|FAILED)" | tail -30
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            echo "--- build errors (also in build-log artifact) ---"
+            grep -m 20 "error:" "$GITHUB_WORKSPACE/build.log" | while IFS= read -r line; do echo "::error::$line"; done
+            tail -50 "$GITHUB_WORKSPACE/build.log"
+          fi
+          exit $STATUS
 
       - name: Verify app
         run: |
@@ -132,6 +133,7 @@ jobs:
           test -d "$APP"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist"
           lipo -info "$APP/Contents/MacOS/SmartTube"
+          codesign --force --deep --sign - --entitlements upstream/SmartTubeApp/SmartTubeApp/SmartTubeApp-macOS.entitlements "$APP"
           codesign --verify --deep --strict "$APP" && echo "codesign OK (ad-hoc)"
           du -sh "$APP"
 
