@@ -1,0 +1,169 @@
+name: Build SmartTube for Mac
+
+# 手動觸發：Actions 分頁 → Build SmartTube for Mac → Run workflow
+# 流程：抓 milika/SmartTubeIOS 最新原始碼 → 本地修補（免 Team ID / 免 Firebase）
+#       → 編譯 Universal (Apple Silicon + Intel) macOS 版 → 打包 .dmg 上傳為 artifact
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/build-mac.yml"]
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "上游版本（分支 / tag / commit）"
+        required: true
+        default: "master"
+
+permissions:
+  contents: read
+
+jobs:
+  build-mac:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout upstream SmartTubeIOS
+        uses: actions/checkout@v4
+        with:
+          repository: milika/SmartTubeIOS
+          ref: ${{ inputs.upstream_ref || 'master' }}
+          path: upstream
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+          git -C upstream log -1 --oneline
+
+      - name: Local patches (no Team ID / no Firebase)
+        working-directory: upstream
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib
+          src = pathlib.Path(".")
+
+          # (a) 佔位 GoogleService-Info.plist，缺檔會編譯失敗；Analytics 關閉。
+          example = src / "SmartTubeApp/SmartTubeApp/GoogleService-Info.plist.example"
+          plist = src / "SmartTubeApp/SmartTubeApp/GoogleService-Info.plist"
+          text = example.read_text()
+          text = text.replace("com.your.bundle.id", "com.void.smarttube.app")
+          text = text.replace("<key>IS_ANALYTICS_ENABLED</key>\n\t<true></true>",
+                              "<key>IS_ANALYTICS_ENABLED</key>\n\t<false></false>")
+          plist.write_text(text)
+          print("patched: GoogleService-Info.plist")
+
+          # (b) 佔位 plist 時不要呼叫 FirebaseApp.configure()。
+          entry = src / "SmartTubeApp/Sources/AppEntry.swift"
+          t = entry.read_text()
+          old = """        CrashlyticsLogger.isEnabled = !settingsStore.settings.disableAnalytics
+                  if CrashlyticsLogger.isEnabled {
+                      FirebaseApp.configure()
+                  }"""
+          new = """        CrashlyticsLogger.isEnabled = !settingsStore.settings.disableAnalytics
+                  // Local build: skip Firebase when GoogleService-Info.plist is a placeholder.
+                  if let path = Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist"),
+                     let dict = NSDictionary(contentsOfFile: path),
+                     let appID = dict["GOOGLE_APP_ID"] as? String, appID.contains("YOUR_") {
+                      CrashlyticsLogger.isEnabled = false
+                  }
+                  if CrashlyticsLogger.isEnabled {
+                      FirebaseApp.configure()
+                  }"""
+          assert old in t, "AppEntry.swift Firebase block not found - upstream changed"
+          entry.write_text(t.replace(old, new))
+          print("patched: AppEntry.swift")
+
+          # (c) 停用 Crashlytics 上傳 dSYM build phase。
+          pbx = src / "SmartTubeApp/SmartTubeApp.xcodeproj/project.pbxproj"
+          t = pbx.read_text()
+          crash = 'shellScript = "\\"${BUILD_DIR%Build/*}SourcePackages/checkouts/firebase-ios-sdk/Crashlytics/run\\" -gsp \\"${SRCROOT}/SmartTubeApp/GoogleService-Info.plist\\"\\n";'
+          assert crash in t, "Crashlytics build phase not found - upstream changed"
+          pbx.write_text(t.replace(crash, 'shellScript = "exit 0\\n";'))
+          print("patched: Crashlytics build phase")
+
+          # (d) macOS entitlements 只留 sandbox + 網路，ad-hoc 簽名可跑（iCloud 同步停用）。
+          ent = src / "SmartTubeApp/SmartTubeApp/SmartTubeApp-macOS.entitlements"
+          ent.write_text('''<?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          \t<key>com.apple.security.app-sandbox</key>
+          \t<true/>
+          \t<key>com.apple.security.network.client</key>
+          \t<true/>
+          </dict>
+          </plist>
+          ''')
+          print("patched: macOS entitlements")
+          PYEOF
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: DerivedData/SourcePackages
+          key: spm-mac-${{ hashFiles('upstream/**/Package.resolved') }}
+          restore-keys: spm-mac-
+
+      - name: Build (Release, Universal, ad-hoc signed)
+        working-directory: upstream
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace SmartTube.xcworkspace \
+            -scheme SmartTube \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/DerivedData" \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGNING_REQUIRED=YES \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
+            ENABLE_HARDENED_RUNTIME=NO \
+            build 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | grep -E "error:|BUILD (SUCCEEDED|FAILED)" | tail -30
+
+      - name: Verify app
+        run: |
+          APP="$GITHUB_WORKSPACE/DerivedData/Build/Products/Release/SmartTube.app"
+          test -d "$APP"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist"
+          lipo -info "$APP/Contents/MacOS/SmartTube"
+          codesign --verify --deep --strict "$APP" && echo "codesign OK (ad-hoc)"
+          du -sh "$APP"
+
+      - name: Package DMG + ZIP
+        run: |
+          APP="$GITHUB_WORKSPACE/DerivedData/Build/Products/Release/SmartTube.app"
+          mkdir -p staging dist
+          ditto "$APP" "staging/SmartTube.app"
+          ln -s /Applications staging/Applications
+          cat > staging/安裝說明.txt <<'EOF'
+          SmartTube 本地編譯版（ad-hoc 簽名，未經 Apple 公證）
+          1. 把 SmartTube.app 拖到 Applications。
+          2. 第一次開啟若被 Gatekeeper 擋下：在 Finder 對 SmartTube.app 按右鍵 → 打開 → 再按「打開」。
+             或在終端機執行：xattr -dr com.apple.quarantine /Applications/SmartTube.app
+          3. 本地版停用 iCloud 同步與 Analytics，其餘功能（播放、SponsorBlock、Google 登入）正常。
+          需求：macOS 14 以上。
+          EOF
+          hdiutil create -volname "SmartTube" -srcfolder staging -ov -format UDZO dist/SmartTube-macOS.dmg
+          ditto -c -k --keepParent "$APP" dist/SmartTube-macOS.zip
+          ls -lh dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartTube-macOS
+          path: dist/
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
