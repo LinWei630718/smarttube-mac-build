@@ -22,6 +22,9 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
+      - name: Checkout build repo (translations)
+        uses: actions/checkout@v4
+
       - name: Checkout upstream SmartTubeIOS
         uses: actions/checkout@v4
         with:
@@ -96,6 +99,52 @@ jobs:
           </plist>
           ''')
           print("patched: macOS entitlements")
+
+          # (e) 繁體中文 (zh-Hant) 介面：把 build repo 的 zh-Hant.json 注入字串目錄。
+          import json, plistlib
+          zh = json.loads(pathlib.Path("../zh-Hant.json").read_text())
+          catalog_path = src / "SmartTubeIOS/Sources/SmartTubeIOS/Localizable.xcstrings"
+          catalog = json.loads(catalog_path.read_text())
+          for key, value in zh.items():
+              entry = catalog["strings"].setdefault(key, {})
+              entry.setdefault("localizations", {})["zh-Hant"] = {
+                  "stringUnit": {"state": "translated", "value": value}}
+          catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2))
+          print(f"patched: zh-Hant localizations ({len(zh)} strings)")
+
+          # (f) 專案 knownRegions 加入 zh-Hant。
+          t = pbx.read_text()
+          if '"zh-Hant"' not in t:
+              assert '"zh-Hans",' in t
+              pbx.write_text(t.replace('"zh-Hans",', '"zh-Hans",\n\t\t\t\t"zh-Hant",', 1))
+          print("patched: knownRegions zh-Hant")
+
+          # (g) 預設介面語言鎖定繁體中文。
+          info_path = src / "SmartTubeApp/SmartTubeApp/Info-macOS.plist"
+          info = plistlib.loads(info_path.read_bytes())
+          info["CFBundleDevelopmentRegion"] = "zh-Hant"
+          info["CFBundleLocalizations"] = ["zh-Hant", "en"]
+          info_path.write_bytes(plistlib.dumps(info))
+          print("patched: Info-macOS.plist default zh-Hant")
+
+          # (h) enum rawValue 直接顯示的標籤改走在地化查詢。
+          raw_patches = [
+              ("SmartTubeIOS/Sources/SmartTubeIOS/Views/RootView.swift",
+               "Label(section.rawValue,", "Label(LocalizedStringKey(section.rawValue),"),
+              ("SmartTubeIOS/Sources/SmartTubeIOS/Views/Common/LibraryView.swift",
+               "Text(sec.rawValue)", "Text(LocalizedStringKey(sec.rawValue))"),
+              ("SmartTubeIOS/Sources/SmartTubeIOS/Views/Channel/ChannelView.swift",
+               "Text(tab.rawValue)", "Text(LocalizedStringKey(tab.rawValue))"),
+              ("SmartTubeIOS/Sources/SmartTubeIOS/Views/Settings/SettingsView.swift",
+               "Text(t.rawValue)", "Text(LocalizedStringKey(t.rawValue))"),
+              ("SmartTubeIOS/Sources/SmartTubeIOS/Views/Settings/SettingsView.swift",
+               "Text(q.rawValue.capitalized)", "Text(LocalizedStringKey(q.rawValue.capitalized))"),
+          ]
+          for rel, old, new in raw_patches:
+              fp = src / rel; ft = fp.read_text()
+              assert old in ft, f"{rel}: {old} not found - upstream changed"
+              fp.write_text(ft.replace(old, new))
+          print("patched: rawValue labels localized")
           PYEOF
 
       - name: Cache Swift packages
