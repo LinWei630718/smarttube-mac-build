@@ -148,7 +148,7 @@ jobs:
           PYEOF
 
       - name: Cache Swift packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: DerivedData/SourcePackages
           key: spm-mac-${{ hashFiles('upstream/**/Package.resolved') }}
