@@ -15,7 +15,7 @@ on:
         default: "master"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-mac:
@@ -218,3 +218,23 @@ jobs:
           name: build-log
           path: build.log
           retention-days: 7
+
+      - name: Publish Release (manual trigger only)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APP="$GITHUB_WORKSPACE/DerivedData/Build/Products/Release/SmartTube.app"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+          TAG="v${VERSION}-$(date +%Y%m%d)"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            TAG="${TAG}-${GITHUB_RUN_NUMBER}"
+          fi
+          cat > release-notes.md <<'EOF'
+          SmartTube macOS 版（Universal：Apple Silicon + Intel）
+
+          - ad-hoc 簽名，未經 Apple 公證。
+          - 第一次開啟若被 Gatekeeper 擋下：在 Finder 對 SmartTube.app 按右鍵 → 打開 → 再按「打開」；或在終端機執行 `xattr -dr com.apple.quarantine /Applications/SmartTube.app`。
+          - 需求：macOS 14 以上。
+          EOF
+          gh release create "$TAG" dist/SmartTube-macOS.dmg dist/SmartTube-macOS.zip --repo "$GITHUB_REPOSITORY" --title "SmartTube $TAG" --notes-file release-notes.md
