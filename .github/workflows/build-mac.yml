@@ -23,10 +23,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout build repo (translations)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Checkout upstream SmartTubeIOS
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: milika/SmartTubeIOS
           ref: ${{ inputs.upstream_ref || 'master' }}
@@ -205,7 +205,7 @@ jobs:
           ls -lh dist
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SmartTube-macOS
           path: dist/
@@ -213,7 +213,7 @@ jobs:
 
       - name: Upload build log on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-log
           path: build.log
